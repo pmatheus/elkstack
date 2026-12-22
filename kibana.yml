@@ -1,5 +1,5 @@
 server.host: "0.0.0.0"
-server.publicBaseUrl: "https://${HOST_IP}:5601"
+server.publicBaseUrl: "https://${HOST_IP}:${KIBANA_PORT}"
 server.name: "kibana"
 
 elasticsearch.hosts: ["https://elastic:9200"]
@@ -18,3 +18,31 @@ server.ssl.key: config/certs/kibana/kibana.key
 server.ssl.certificateAuthorities: ["config/certs/ca/ca.crt"]
 
 monitoring.ui.container.elasticsearch.enabled: true
+
+# Configurações de Fleet (utilizadas quando o Fleet Server está habilitado)
+xpack.fleet.agents.fleet_server.hosts: ["https://${HOST_IP}:${FLEET_PORT}"]
+xpack.fleet.packages:
+  - name: fleet_server
+    version: latest
+  - name: system
+    version: latest
+xpack.fleet.agentPolicies:
+  - name: Fleet-Server-Policy
+    id: fleet-server-policy
+    namespace: default
+    package_policies:
+      - name: fleet_server-1
+        package:
+          name: fleet_server
+
+# Preconfigure Fleet output to skip TLS verification (dev only)
+# This avoids needing xpack.fleet.agents.elasticsearch.ca_sha256
+xpack.fleet.outputs:
+  - id: default
+    name: default
+    type: elasticsearch
+    is_default: true
+    is_default_monitoring: true
+    hosts: ["https://${HOST_IP}:${ES_PORT}"]
+    config:
+      ssl.verification_mode: none

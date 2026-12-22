@@ -15,16 +15,23 @@ networks:
 
 services:
   setup:
-    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION:-9.6.0}
     volumes:
       - certs:/usr/share/elasticsearch/config/certs
     user: "0"
     command: >
       bash -c '
+        if [ -z "${ELASTIC_PASSWORD}" ]; then
+          echo "Set the ELASTIC_PASSWORD environment variable in the .env file";
+          exit 1;
+        elif [ -z "${KIBANA_PASSWORD}" ]; then
+          echo "Set the KIBANA_PASSWORD environment variable in the .env file";
+          exit 1;
+        fi;
         if [ ! -f config/certs/ca.zip ]; then
           echo "Gerando CA...";
           bin/elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip;
-          unzip config/certs/ca.zip -d config/certs;
+          unzip -o config/certs/ca.zip -d config/certs;
         fi;
         if [ ! -f config/certs/certs.zip ]; then
           echo "Gerando Certificados para IP ${HOST_IP}...";
@@ -44,11 +51,33 @@ services:
           "    ip:\n"\
           "      - 127.0.0.1\n"\
           "      - ${HOST_IP}\n"\
+          "  - name: fleet-server\n"\
+          "    dns:\n"\
+          "      - fleet-server\n"\
+          "      - localhost\n"\
+          "    ip:\n"\
+          "      - 127.0.0.1\n"\
+          "      - ${HOST_IP}\n"\
           > config/certs/instances.yml;
           bin/elasticsearch-certutil cert --silent --pem -out config/certs/certs.zip --in config/certs/instances.yml --ca-cert config/certs/ca/ca.crt --ca-key config/certs/ca/ca.key;
-          unzip config/certs/certs.zip -d config/certs;
+          unzip -o config/certs/certs.zip -d config/certs;
+        elif [ ! -f config/certs/fleet-server/fleet-server.crt ]; then
+          echo "Gerando Certificado ausente do Fleet Server para IP ${HOST_IP}...";
+          echo -ne \
+          "instances:\n"\
+          "  - name: fleet-server\n"\
+          "    dns:\n"\
+          "      - fleet-server\n"\
+          "      - localhost\n"\
+          "    ip:\n"\
+          "      - 127.0.0.1\n"\
+          "      - ${HOST_IP}\n"\
+          > config/certs/fleet-instances.yml;
+          bin/elasticsearch-certutil cert --silent --pem -out config/certs/fleet-certs.zip --in config/certs/fleet-instances.yml --ca-cert config/certs/ca/ca.crt --ca-key config/certs/ca/ca.key;
+          unzip -o config/certs/fleet-certs.zip -d config/certs;
         fi;
         chown -R 1000:0 config/certs;
+        chmod -R g+rX config/certs;
         echo "Setup de Certificados Concluído.";
       '
 
@@ -56,20 +85,22 @@ services:
     depends_on:
       setup:
         condition: service_completed_successfully
-    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION:-9.6.0}
+    labels:
+      co.elastic.logs/module: elasticsearch
     volumes:
       - certs:/usr/share/elasticsearch/config/certs
       - esdata01:/usr/share/elasticsearch/data
     ports:
-      - ${ES_PORT}:9200
+      - ${ES_PORT:-9200}:9200
     restart: always
     environment:
       - node.name=elastic
-      - cluster.name=${CLUSTER_NAME}
+      - cluster.name=${CLUSTER_NAME:-elastic}
       - cluster.initial_master_nodes=elastic
       - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
       - bootstrap.memory_lock=true
-      - ES_JAVA_OPTS=-Xms2g -Xmx2g
+      - ES_JAVA_OPTS=${ES_JAVA_OPTS:--Xms2g -Xmx2g}
       - xpack.security.enabled=true
       - xpack.security.http.ssl.enabled=true
       - xpack.security.http.ssl.key=certs/elastic/elastic.key
@@ -79,64 +110,144 @@ services:
       - xpack.security.transport.ssl.key=certs/elastic/elastic.key
       - xpack.security.transport.ssl.certificate=certs/elastic/elastic.crt
       - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.license.self_generated.type=${LICENSE}
-    mem_limit: ${ES_MEM_LIMIT}
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.license.self_generated.type=${LICENSE:-basic}
+    mem_limit: ${ES_MEM_LIMIT:-4g}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     healthcheck:
       test: ["CMD-SHELL", "curl -s --cacert config/certs/ca/ca.crt -u elastic:${ELASTIC_PASSWORD} https://localhost:9200 | grep -q 'cluster_name'"]
       interval: 10s
       timeout: 10s
-      retries: 24
+      retries: 60
 
   es-setup:
-    image: curlimages/curl:8.7.1
+    image: curlimages/curl:8.24.0
     user: "0"
     depends_on:
       elastic:
         condition: service_healthy
     volumes:
-      - certs:/certs
+      - certs:/certs:ro
     environment:
       - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
       - KIBANA_PASSWORD=${KIBANA_PASSWORD}
+    restart: "no"
     command: >
       sh -c '
         echo "Ajustando senhas e limites de disco...";
-        # 1. Reset Kibana System Password
         until curl -s -X POST --cacert /certs/ca/ca.crt -u "elastic:${ELASTIC_PASSWORD}" -H "Content-Type: application/json" https://elastic:9200/_security/user/kibana_system/_password -d "{\"password\":\"${KIBANA_PASSWORD}\"}" | grep -q "^{}"; do
           sleep 5;
         done;
-        # 2. Desabilitar Watermarks (Lab Mode)
         curl -s -X PUT --cacert /certs/ca/ca.crt -u "elastic:${ELASTIC_PASSWORD}" -H "Content-Type: application/json" https://elastic:9200/_cluster/settings -d "{\"persistent\":{\"cluster.routing.allocation.disk.threshold_enabled\":false}}";
+        echo "";
         echo "Elastic Ready.";
-        touch /tmp/done;
-        tail -f /dev/null;
       '
-    healthcheck:
-      test: ["CMD-SHELL", "[ -f /tmp/done ]"]
-      interval: 5s
-      timeout: 5s
-      retries: 60
 
   kibana:
     depends_on:
-      es-setup:
+      elastic:
         condition: service_healthy
-    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+      es-setup:
+        condition: service_completed_successfully
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION:-9.6.0}
+    labels:
+      co.elastic.logs/module: kibana
     volumes:
-      - certs:/usr/share/kibana/config/certs
+      - certs:/usr/share/kibana/config/certs:ro
       - kibanadata:/usr/share/kibana/data
       - ./kibana.yml:/usr/share/kibana/config/kibana.yml:Z
     ports:
-      - ${KIBANA_PORT}:5601
+      - ${KIBANA_PORT:-5601}:5601
     restart: always
     environment:
       - HOST_IP=${HOST_IP}
+      - ES_PORT=${ES_PORT:-9200}
+      - KIBANA_PORT=${KIBANA_PORT:-5601}
+      - FLEET_PORT=${FLEET_PORT:-8220}
       - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
       - KIBANA_PASSWORD=${KIBANA_PASSWORD}
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
-    mem_limit: ${KB_MEM_LIMIT}
+    mem_limit: ${KB_MEM_LIMIT:-2g}
     healthcheck:
-      test: ["CMD-SHELL", "curl -s -k -u elastic:${ELASTIC_PASSWORD} https://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
+      test: ["CMD-SHELL", "curl -s --cacert config/certs/ca/ca.crt -u elastic:${ELASTIC_PASSWORD} https://localhost:5601/api/status | grep -q '\"overall\":{\"level\":\"available\"'"]
       interval: 10s
       timeout: 10s
-      retries: 24
+      retries: 60
+
+  kibana-setup:
+    profiles:
+      - fleet
+    image: curlimages/curl:8.24.0
+    user: "0"
+    depends_on:
+      elastic:
+        condition: service_healthy
+      kibana:
+        condition: service_healthy
+    volumes:
+      - certs:/certs:ro
+    environment:
+      - KIBANA_URL=https://kibana:5601
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+    restart: "no"
+    command: >
+      sh -c '
+        echo "Waiting for Kibana API to be available...";
+        until curl -s --cacert /certs/ca/ca.crt -u "elastic:${ELASTIC_PASSWORD}" "$${KIBANA_URL}/api/status" | grep -q "\"overall\":{\"level\":\"available\""; do
+          sleep 5;
+        done;
+        echo "Triggering Fleet setup...";
+        until curl -s --cacert /certs/ca/ca.crt -u "elastic:${ELASTIC_PASSWORD}" -H "kbn-xsrf: true" -X POST "$${KIBANA_URL}/api/fleet/setup" | grep -q "\"isInitialized\":true"; do
+          sleep 5;
+        done;
+        echo "Fleet setup complete.";
+      '
+
+  fleet-server:
+    profiles:
+      - fleet
+    depends_on:
+      elastic:
+        condition: service_healthy
+      kibana:
+        condition: service_healthy
+      kibana-setup:
+        condition: service_completed_successfully
+    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION:-9.6.0}
+    volumes:
+      - certs:/certs:ro
+      - fleetserverdata:/usr/share/elastic-agent/state
+    ports:
+      - ${FLEET_PORT:-8220}:8220
+    user: root
+    restart: always
+    environment:
+      - SSL_CERTIFICATE_AUTHORITIES=/certs/ca/ca.crt
+      - CERTIFICATE_AUTHORITIES=/certs/ca/ca.crt
+      - FLEET_CA=/certs/ca/ca.crt
+      - FLEET_ENROLL=1
+      - FLEET_INSECURE=false
+      - FLEET_SERVER_ELASTICSEARCH_CA=/certs/ca/ca.crt
+      - FLEET_SERVER_ELASTICSEARCH_HOST=https://elastic:9200
+      - FLEET_SERVER_ELASTICSEARCH_INSECURE=false
+      - FLEET_SERVER_ENABLE=true
+      - FLEET_SERVER_CERT=/certs/fleet-server/fleet-server.crt
+      - FLEET_SERVER_CERT_KEY=/certs/fleet-server/fleet-server.key
+      - FLEET_SERVER_HOST=0.0.0.0
+      - FLEET_SERVER_POLICY_ID=fleet-server-policy
+      - FLEET_SERVER_PORT=8220
+      - FLEET_URL=https://fleet-server:8220
+      - KIBANA_FLEET_CA=/certs/ca/ca.crt
+      - KIBANA_FLEET_SETUP=1
+      - KIBANA_FLEET_USERNAME=elastic
+      - KIBANA_FLEET_PASSWORD=${ELASTIC_PASSWORD}
+      - KIBANA_HOST=https://kibana:5601
+    mem_limit: ${FLEET_MEM_LIMIT:-1g}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s --cacert /certs/ca/ca.crt https://localhost:8220/api/status | grep -q 'HEALTHY'"]
+      interval: 10s
+      timeout: 10s
+      retries: 60
